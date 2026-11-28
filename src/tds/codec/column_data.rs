@@ -18,10 +18,10 @@ mod legacy_codepages;
 #[cfg(test)]
 mod lossy_codepage;
 mod money;
-mod plp;
+pub(super) mod plp;
 mod sql_variant;
 mod string;
-mod text;
+pub(super) mod text;
 #[cfg(feature = "tds73")]
 mod time;
 mod udt;

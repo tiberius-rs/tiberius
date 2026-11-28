@@ -1,4 +1,4 @@
-use crate::tds::codec::TokenSspi;
+use crate::tds::{codec::TokenSspi, stream::QueryStream};
 use crate::{
     client::Connection,
     tds::codec::{
@@ -124,6 +124,7 @@ pub enum ReceivedToken {
     #[allow(dead_code)]
     NewAltResultset(Arc<TokenAltMetaData<'static>>),
     Row(TokenRow<'static>),
+    RawRow(Option<Vec<u8>>),
     // COMPUTE-clause rows are decoded and traced but not surfaced through the
     // public result API. TODO(surface): expose ALTROW data to callers.
     #[allow(dead_code)]
@@ -174,6 +175,7 @@ pub enum ReceivedToken {
 pub(crate) struct TokenStream<'a, S: AsyncRead + AsyncWrite + Unpin + Send> {
     conn: &'a mut Connection<S>,
     last_error: Option<Error>,
+    raw_rows: Option<Arc<AtomicBool>>,
 }
 
 impl<'a, S> TokenStream<'a, S>
@@ -184,7 +186,16 @@ where
         Self {
             conn,
             last_error: None,
+            raw_rows: None,
         }
+    }
+
+    pub(crate) fn into_query_stream(mut self) -> QueryStream<'a> {
+        // QueryStream must select the row reader after metadata is yielded,
+        // while this token reader is already inside a type-erased BoxStream.
+        let raw_rows = Arc::new(AtomicBool::new(false));
+        self.raw_rows = Some(raw_rows.clone());
+        QueryStream::new(self.try_unfold(), raw_rows)
     }
 
     pub(crate) async fn flush_done(self) -> crate::Result<TokenDone> {
@@ -480,10 +491,24 @@ where
             let ty = TokenType::try_from(ty_byte)
                 .map_err(|_| Error::Protocol(format!("invalid token type {:x}", ty_byte).into()))?;
 
+            let raw_rows = this
+                .raw_rows
+                .as_ref()
+                .is_some_and(|mode| mode.load(Ordering::Relaxed));
+
+            if raw_rows && matches!(ty, TokenType::AltMetaData | TokenType::AltRow) {
+                return Err(Error::Conversion(
+                    "into_stream does not support alternate result sets".into(),
+                ));
+            }
+
             let token = match ty {
                 TokenType::ReturnStatus => this.get_return_status().await?,
                 TokenType::ColMetaData => this.get_col_metadata().await?,
                 TokenType::AltMetaData => this.get_alt_col_metadata().await?,
+                TokenType::Row | TokenType::NbcRow if raw_rows => ReceivedToken::RawRow(
+                    TokenRow::decode_raw(this.conn, matches!(ty, TokenType::NbcRow)).await?,
+                ),
                 TokenType::Row => this.get_row().await?,
                 TokenType::AltRow => this.get_alt_row().await?,
                 TokenType::NbcRow => this.get_nbc_row().await?,
@@ -526,7 +551,7 @@ mod tests {
     use crate::client::Connection;
     use crate::tds::codec::{Encode, Packet, PacketHeader, PacketStatus};
     use crate::{Error, SqlReadBytes};
-    use bytes::BytesMut;
+    use bytes::{BufMut, BytesMut};
     use futures_util::io::{AsyncRead, AsyncWrite};
     use std::io;
     use std::pin::Pin;
@@ -539,11 +564,18 @@ mod tests {
     struct MockStream {
         data: Vec<u8>,
         pos: usize,
+        pause_at: Option<(usize, std::sync::Arc<std::sync::atomic::AtomicBool>)>,
+        read_error: Option<io::ErrorKind>,
     }
 
     impl MockStream {
         fn new(data: Vec<u8>) -> Self {
-            Self { data, pos: 0 }
+            Self {
+                data,
+                pos: 0,
+                pause_at: None,
+                read_error: None,
+            }
         }
     }
 
@@ -553,7 +585,21 @@ mod tests {
             _: &mut TaskContext<'_>,
             buf: &mut [u8],
         ) -> Poll<io::Result<usize>> {
-            let remaining = &self.data[self.pos..];
+            if self.pos == self.data.len() && !buf.is_empty() {
+                if let Some(kind) = self.read_error {
+                    return Poll::Ready(Err(io::Error::new(kind, "injected transport read error")));
+                }
+            }
+            let end = match &self.pause_at {
+                Some((end, ready)) if !ready.load(std::sync::atomic::Ordering::Relaxed) => {
+                    if self.pos == *end && !buf.is_empty() {
+                        return Poll::Pending;
+                    }
+                    *end
+                }
+                _ => self.data.len(),
+            };
+            let remaining = &self.data[self.pos..end];
             let n = remaining.len().min(buf.len());
             buf[..n].copy_from_slice(&remaining[..n]);
             self.pos += n;
@@ -678,6 +724,692 @@ mod tests {
 
     fn conn_over(payload: &[u8]) -> Connection<MockStream> {
         Connection::test_over(MockStream::new(packet_bytes(payload)), false)
+    }
+
+    fn raw_metadata(ty: crate::TypeInfo, columns: usize) -> Vec<u8> {
+        let mut buf = BytesMut::new();
+        buf.put_u8(0x81);
+        buf.put_u16_le(columns as u16);
+        for _ in 0..columns {
+            buf.put_u32_le(0);
+            buf.put_u16_le(1);
+            ty.clone().encode(&mut buf).unwrap();
+            if matches!(&ty, crate::TypeInfo::VarLenSized(ctx) if ctx.r#type() == crate::VarLenType::NText)
+            {
+                buf.put_u8(0); // Server-side TableName has a NumParts byte.
+            }
+            let mut name = Vec::new();
+            write_b_varchar(&mut name, "value");
+            buf.extend_from_slice(&name);
+        }
+        buf.to_vec()
+    }
+
+    fn raw_type(ty: crate::VarLenType, max: bool) -> crate::TypeInfo {
+        crate::TypeInfo::VarLenSized(crate::VarLenContext::new(
+            ty,
+            if ty == crate::VarLenType::NText {
+                i32::MAX as usize
+            } else if max {
+                0xffff
+            } else {
+                100
+            },
+            (!matches!(
+                ty,
+                crate::VarLenType::BigBinary | crate::VarLenType::BigVarBin
+            ))
+            .then(|| {
+                crate::Collation::new(
+                    0x409
+                        | if ty == crate::VarLenType::BigVarChar {
+                            1 << 26
+                        } else {
+                            0
+                        },
+                    0,
+                )
+            }),
+        ))
+    }
+
+    fn raw_row(value: Option<&[u8]>, max: bool, nbc: bool) -> Vec<u8> {
+        let mut row = vec![if nbc { 0xd2 } else { 0xd1 }];
+        if nbc {
+            row.push(u8::from(value.is_none()));
+            if value.is_none() {
+                return row;
+            }
+        }
+        match (value, max) {
+            (None, false) => row.extend_from_slice(&u16::MAX.to_le_bytes()),
+            (None, true) => row.extend_from_slice(&u64::MAX.to_le_bytes()),
+            (Some(bytes), false) => {
+                row.extend_from_slice(&(bytes.len() as u16).to_le_bytes());
+                row.extend_from_slice(bytes);
+            }
+            (Some(bytes), true) => {
+                row.extend_from_slice(&(u64::MAX - 1).to_le_bytes());
+                for chunk in bytes.chunks(3) {
+                    row.extend_from_slice(&(chunk.len() as u32).to_le_bytes());
+                    row.extend_from_slice(chunk);
+                }
+                row.extend_from_slice(&0u32.to_le_bytes());
+            }
+        }
+        row
+    }
+
+    fn raw_ntext_row(value: Option<&[u8]>, nbc: bool) -> Vec<u8> {
+        let mut row = vec![if nbc { 0xd2 } else { 0xd1 }];
+        if nbc {
+            row.push(u8::from(value.is_none()));
+            if value.is_none() {
+                return row;
+            }
+        }
+        if let Some(bytes) = value {
+            row.extend_from_slice(&[1, 0xaa]);
+            row.extend_from_slice(&[0; 8]);
+            row.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+            row.extend_from_slice(bytes);
+        } else {
+            row.push(0);
+        }
+        row
+    }
+
+    #[tokio::test]
+    async fn into_stream_preserves_payloads_without_decoding() {
+        use crate::VarLenType::*;
+
+        for (ty, max) in [
+            (NVarchar, false),
+            (NVarchar, true),
+            (NChar, false),
+            (NText, false),
+            (BigVarChar, false),
+            (BigVarChar, true),
+            (BigChar, false),
+            (BigVarBin, false),
+            (BigVarBin, true),
+            (BigBinary, false),
+        ] {
+            for nbc in [false, true] {
+                // Each Unicode fragment is invalid on its own. The raw reader
+                // must bypass even lossy decoding, not reconstruct its output.
+                let fragments: [&[u8]; 3] = [&[0x00, 0xd8], &[], &[0x00, 0xdc, 0xff, 0x80]];
+                let expected = fragments.concat();
+                let mut payload = raw_metadata(raw_type(ty, max), 1);
+                for bytes in fragments {
+                    payload.extend(if ty == NText {
+                        raw_ntext_row(Some(bytes), nbc)
+                    } else {
+                        raw_row(Some(bytes), max, nbc)
+                    });
+                }
+                payload.extend(done_token(0, 0, 3));
+
+                let mut conn = conn_over(&payload);
+                conn.context_mut().set_lossy_utf16(true);
+                conn.context_mut().set_lossy_codepage(true);
+                let mut stream = TokenStream::new(&mut conn).into_query_stream();
+                stream.forward_to_metadata().await.unwrap();
+                assert_eq!(stream.columns().await.unwrap().unwrap().len(), 1);
+                let mut output = Vec::new();
+                assert_eq!(
+                    stream.into_stream(&mut output).await.unwrap(),
+                    expected.len() as u64,
+                    "{ty:?}, max={max}, nbc={nbc}"
+                );
+                assert_eq!(output, expected);
+                assert!(conn.is_eof());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn into_stream_reads_values_across_packet_boundaries() {
+        for known_length in [false, true] {
+            let bytes: Vec<u8> = (0..256).cycle().take(20_000).map(|n| n as u8).collect();
+            let mut payload = raw_metadata(raw_type(crate::VarLenType::BigVarBin, true), 1);
+            let mut row = raw_row(Some(&bytes), true, false);
+            if known_length {
+                row[1..9].copy_from_slice(&(bytes.len() as u64).to_le_bytes());
+            }
+            payload.extend(row);
+            payload.extend(done_token(0, 0, 1));
+            // Boundaries deliberately split lengths, chunks and value bytes.
+            let chunks: Vec<_> = payload.chunks(509).collect();
+            let mut wire = Vec::new();
+            for (i, chunk) in chunks.iter().enumerate() {
+                wire.extend(if i + 1 == chunks.len() {
+                    packet_bytes(chunk)
+                } else {
+                    normal_packet_bytes(chunk)
+                });
+            }
+            let mut conn = Connection::test_over(MockStream::new(wire), false);
+            let mut stream = TokenStream::new(&mut conn).into_query_stream();
+            stream.forward_to_metadata().await.unwrap();
+            let mut output = vec![0x5a];
+            assert_eq!(
+                stream.into_stream(&mut output).await.unwrap(),
+                bytes.len() as u64
+            );
+            assert_eq!(output[0], 0x5a);
+            assert_eq!(output[1..], bytes);
+        }
+
+        use crate::VarLenType::{BigVarBin, NText};
+
+        let bytes = [0x3d, 0xd8, 0x00, 0xde, 0x80, 0xff];
+        for (ty, max, known_length) in [
+            (BigVarBin, false, false),
+            (BigVarBin, true, false),
+            (BigVarBin, true, true),
+            (NText, false, false),
+        ] {
+            for nbc in [false, true] {
+                let mut row = if ty == NText {
+                    raw_ntext_row(Some(&bytes), nbc)
+                } else {
+                    raw_row(Some(&bytes), max, nbc)
+                };
+                if known_length {
+                    let offset = 1 + usize::from(nbc);
+                    row[offset..offset + 8].copy_from_slice(&(bytes.len() as u64).to_le_bytes());
+                }
+                for split in 1..row.len() {
+                    let mut payload = raw_metadata(raw_type(ty, max), 1);
+                    payload.extend_from_slice(&row[..split]);
+                    let mut wire = normal_packet_bytes(&payload);
+                    let mut tail = row[split..].to_vec();
+                    tail.extend(done_token(0, 0, 1));
+                    wire.extend(packet_bytes(&tail));
+                    let mut conn = Connection::test_over(MockStream::new(wire), false);
+                    let mut stream = TokenStream::new(&mut conn).into_query_stream();
+                    stream.forward_to_metadata().await.unwrap();
+                    let mut output = Vec::new();
+                    assert_eq!(
+                        stream.into_stream(&mut output).await.unwrap(),
+                        bytes.len() as u64,
+                        "{ty:?}, known_length={known_length}, nbc={nbc}, split={split}"
+                    );
+                    assert_eq!(output, bytes);
+                    assert!(conn.is_eof());
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn into_stream_rejects_invalid_shape_before_writing() {
+        let ty = raw_type(crate::VarLenType::NVarchar, false);
+        for (ty, columns) in [
+            (ty.clone(), 0),
+            (ty, 2),
+            (crate::TypeInfo::FixedLen(crate::FixedLenType::Int4), 1),
+        ] {
+            let mut payload = raw_metadata(ty, columns);
+            payload.push(0x00); // Must reject the schema before parsing this token.
+            let mut conn = conn_over(&payload);
+            let mut stream = TokenStream::new(&mut conn).into_query_stream();
+            stream.forward_to_metadata().await.unwrap();
+            let mut output = Vec::new();
+            assert!(matches!(
+                stream.into_stream(&mut output).await,
+                Err(Error::Conversion(_))
+            ));
+            assert!(output.is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn into_stream_distinguishes_null_empty_and_missing_results() {
+        use crate::VarLenType::{BigVarBin, NText};
+
+        for (ty, max, known_length) in [
+            (BigVarBin, false, false),
+            (BigVarBin, true, false),
+            (BigVarBin, true, true),
+            (NText, false, false),
+        ] {
+            let values: &[Option<&[u8]>] = if known_length {
+                &[Some(&[])]
+            } else if ty == NText {
+                &[None, Some(&[]), Some(&[0x41])]
+            } else {
+                &[None, Some(&[])]
+            };
+            for nbc in [false, true] {
+                for &value in values {
+                    let mut payload = raw_metadata(raw_type(ty, max), 1);
+                    let mut row = if ty == NText {
+                        raw_ntext_row(value, nbc)
+                    } else {
+                        raw_row(value, max, nbc)
+                    };
+                    if known_length && value.is_some() {
+                        let offset = 1 + usize::from(nbc);
+                        row[offset..offset + 8].copy_from_slice(&0u64.to_le_bytes());
+                    }
+                    payload.extend(row);
+                    payload.extend(done_token(0, 0, 1));
+                    let mut conn = conn_over(&payload);
+                    let mut stream = TokenStream::new(&mut conn).into_query_stream();
+                    stream.forward_to_metadata().await.unwrap();
+                    let mut output = Vec::new();
+                    let result = stream.into_stream(&mut output).await;
+                    match value {
+                        None => {
+                            assert!(matches!(result, Err(Error::Conversion(_))));
+                            assert!(output.is_empty());
+                        }
+                        Some(bytes) => {
+                            assert_eq!(result.unwrap(), bytes.len() as u64);
+                            assert_eq!(output, bytes);
+                            assert!(conn.is_eof());
+                        }
+                    }
+                }
+            }
+        }
+        for has_metadata in [false, true] {
+            let mut payload = if has_metadata {
+                raw_metadata(raw_type(crate::VarLenType::NVarchar, false), 1)
+            } else {
+                Vec::new()
+            };
+            payload.extend(done_token(0, 0, 0));
+            let mut conn = conn_over(&payload);
+            let mut stream = TokenStream::new(&mut conn).into_query_stream();
+            stream.forward_to_metadata().await.unwrap();
+            let mut output = Vec::new();
+            let result = stream.into_stream(&mut output).await;
+            if has_metadata {
+                assert_eq!(result.unwrap(), 0);
+                assert!(conn.is_eof());
+            } else {
+                assert!(matches!(result, Err(Error::Conversion(_))));
+            }
+            assert!(output.is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn into_stream_reports_trailing_errors_and_additional_results() {
+        for (tail, server_error) in [
+            (
+                raw_metadata(raw_type(crate::VarLenType::BigVarBin, false), 1),
+                false,
+            ),
+            (error_token(50000, "stream failed", "srv", "", 1), true),
+            (raw_row(None, false, false), false),
+            (vec![crate::TokenType::AltMetaData as u8], false),
+            (vec![crate::TokenType::AltRow as u8], false),
+        ] {
+            let mut payload = raw_metadata(raw_type(crate::VarLenType::BigVarBin, false), 1);
+            payload.extend(raw_row(Some(&[0xff, 0x00]), false, false));
+            payload.extend(done_token(1, 0, 1));
+            payload.extend(tail);
+            payload.extend(raw_row(Some(&[0x80]), false, false));
+            payload.extend(done_token(0, 0, 1));
+            let mut conn = conn_over(&payload);
+            let mut stream = TokenStream::new(&mut conn).into_query_stream();
+            stream.forward_to_metadata().await.unwrap();
+            let mut output = Vec::new();
+            let error = stream.into_stream(&mut output).await.unwrap_err();
+            if server_error {
+                assert!(matches!(error, Error::Server(ref e) if e.code() == 50000));
+            } else {
+                assert!(matches!(error, Error::Conversion(_)));
+            }
+            assert_eq!(output, [0xff, 0x00]);
+        }
+    }
+
+    #[tokio::test]
+    async fn into_stream_rejects_truncated_values_without_writing_them() {
+        use crate::VarLenType::{BigVarBin, NText};
+
+        for (ty, max) in [(BigVarBin, false), (BigVarBin, true), (NText, false)] {
+            let row = if ty == NText {
+                raw_ntext_row(Some(&[0xff, 0x00]), false)
+            } else {
+                raw_row(Some(&[0xff, 0x00]), max, false)
+            };
+            for len in 1..row.len() {
+                for kind in [io::ErrorKind::UnexpectedEof, io::ErrorKind::ConnectionReset] {
+                    let mut payload = raw_metadata(raw_type(ty, max), 1);
+                    payload.extend_from_slice(&row[..len]);
+                    let mut io = MockStream::new(if kind == io::ErrorKind::ConnectionReset {
+                        normal_packet_bytes(&payload)
+                    } else {
+                        packet_bytes(&payload)
+                    });
+                    if kind == io::ErrorKind::ConnectionReset {
+                        io.read_error = Some(kind);
+                    }
+                    let mut conn = Connection::test_over(io, false);
+                    let mut stream = TokenStream::new(&mut conn).into_query_stream();
+                    stream.forward_to_metadata().await.unwrap();
+                    let mut output = Vec::new();
+                    let error = stream.into_stream(&mut output).await.unwrap_err();
+                    // Connection's AsyncRead maps transport errors to BrokenPipe.
+                    let expected = if kind == io::ErrorKind::ConnectionReset {
+                        io::ErrorKind::BrokenPipe
+                    } else {
+                        kind
+                    };
+                    assert!(
+                        matches!(
+                            error,
+                            Error::Io { kind: actual, .. } if actual == expected
+                        ),
+                        "{ty:?}, len={len}, kind={kind:?}: {error:?}"
+                    );
+                    if kind == io::ErrorKind::ConnectionReset {
+                        assert!(error.to_string().contains("injected transport read error"));
+                    }
+                    assert!(output.is_empty());
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn into_stream_rejects_consumed_streams_and_preserves_normal_decoding() {
+        use futures_util::TryStreamExt;
+
+        let mut payload = raw_metadata(raw_type(crate::VarLenType::NVarchar, false), 1);
+        payload.extend(raw_row(Some(&[0x41, 0x00, 0xe9, 0x00]), false, false));
+        payload.extend(done_token(0, 0, 1));
+        let mut conn = conn_over(&payload);
+        let mut stream = TokenStream::new(&mut conn).into_query_stream();
+        stream.forward_to_metadata().await.unwrap();
+        stream.try_next().await.unwrap().unwrap();
+        // columns() now prefetches the decoded row into Peekable.
+        stream.columns().await.unwrap();
+        let mut output = Vec::new();
+        assert!(matches!(
+            stream.into_stream(&mut output).await,
+            Err(Error::Conversion(_))
+        ));
+        assert!(output.is_empty());
+
+        let mut conn = conn_over(&payload);
+        let mut stream = TokenStream::new(&mut conn).into_query_stream();
+        stream.forward_to_metadata().await.unwrap();
+        let row = stream.into_row().await.unwrap().unwrap();
+        assert_eq!(row.get::<&str, _>(0), Some("A\u{e9}"));
+    }
+
+    struct ShortWriter {
+        bytes: Vec<u8>,
+        limit: usize,
+        pause_after: usize,
+        ready: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        flushes: usize,
+        closes: usize,
+    }
+
+    impl AsyncWrite for ShortWriter {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            _: &mut TaskContext<'_>,
+            bytes: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            if !self.ready.load(std::sync::atomic::Ordering::Relaxed) {
+                return Poll::Pending;
+            }
+            if self.bytes.len() == self.limit {
+                return Poll::Ready(if self.limit == 0 {
+                    Ok(0)
+                } else {
+                    Err(io::ErrorKind::BrokenPipe.into())
+                });
+            }
+            let len = bytes.len().min(2).min(self.limit - self.bytes.len());
+            self.bytes.extend_from_slice(&bytes[..len]);
+            if self.bytes.len() == self.pause_after {
+                self.ready
+                    .store(false, std::sync::atomic::Ordering::Relaxed);
+            }
+            Poll::Ready(Ok(len))
+        }
+
+        fn poll_flush(mut self: Pin<&mut Self>, _: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
+            self.flushes += 1;
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_close(mut self: Pin<&mut Self>, _: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
+            self.closes += 1;
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    #[tokio::test]
+    async fn into_stream_obeys_backpressure_and_recovers_after_failure_or_cancellation() {
+        use std::future::Future;
+        use std::sync::{
+            atomic::{AtomicBool, Ordering},
+            Arc,
+        };
+        use std::time::Duration;
+
+        for (limit, cancel, invalid_tail, pause_after) in [
+            (usize::MAX, false, false, usize::MAX),
+            (usize::MAX, false, true, usize::MAX),
+            (3, false, true, usize::MAX),
+            (0, false, true, usize::MAX),
+            (usize::MAX, true, true, usize::MAX),
+            (usize::MAX, true, true, 2),
+            (usize::MAX, false, false, 2),
+        ] {
+            let slow_writer = pause_after == 2 && !cancel;
+            let mut payload = raw_metadata(raw_type(crate::VarLenType::BigVarBin, false), 1);
+            payload.extend(raw_row(Some(&[0xff, 0x00, 0x80, 0x41]), false, false));
+            if invalid_tail {
+                payload.push(0x00); // Must not parse this token while the writer is pending.
+            } else if !slow_writer {
+                payload.extend(done_token(0, 0, 1));
+            }
+            let mut next = raw_metadata(raw_type(crate::VarLenType::NVarchar, false), 1);
+            next.extend(raw_row(Some(&[0x41, 0x00]), false, false));
+            next.extend(done_token(0, 0, 1));
+            let mut wire = if slow_writer {
+                normal_packet_bytes(&payload)
+            } else {
+                packet_bytes(&payload)
+            };
+            let pause_at = wire.len();
+            if slow_writer {
+                wire.extend(packet_bytes(&done_token(0, 0, 1)));
+            }
+            wire.extend(packet_bytes(&next));
+            let server_ready = Arc::new(AtomicBool::new(!slow_writer));
+            let mut io = MockStream::new(wire);
+            if slow_writer {
+                io.pause_at = Some((pause_at, server_ready.clone()));
+            }
+            let mut conn = Connection::test_over(io, false);
+            conn.context_mut()
+                .set_command_timeout(Some(Duration::from_millis(20)));
+            let mut stream = TokenStream::new(&mut conn).into_query_stream();
+            stream.forward_to_metadata().await.unwrap();
+            let ready = Arc::new(AtomicBool::new(pause_after == 2));
+            let mut writer = ShortWriter {
+                bytes: Vec::new(),
+                limit,
+                pause_after,
+                ready: ready.clone(),
+                flushes: 0,
+                closes: 0,
+            };
+            let mut future = Box::pin(stream.into_stream(&mut writer));
+            let mut cx = TaskContext::from_waker(futures_util::task::noop_waker_ref());
+            assert!(future.as_mut().poll(&mut cx).is_pending());
+            if cancel {
+                drop(future);
+                assert_eq!(
+                    writer.bytes,
+                    if pause_after == 2 {
+                        &[0xff, 0x00][..]
+                    } else {
+                        &[][..]
+                    }
+                );
+            } else {
+                if pause_after == 2 {
+                    tokio::time::sleep(Duration::from_millis(60)).await;
+                    assert!(future.as_mut().poll(&mut cx).is_pending());
+                }
+                ready.store(true, Ordering::Relaxed);
+                if slow_writer {
+                    // A new server wait gets a fresh deadline after the slow write.
+                    assert!(future.as_mut().poll(&mut cx).is_pending());
+                    server_ready.store(true, Ordering::Relaxed);
+                }
+                let result = future.await;
+                if limit == 0 {
+                    assert!(matches!(
+                        result,
+                        Err(Error::Io {
+                            kind: io::ErrorKind::WriteZero,
+                            ..
+                        })
+                    ));
+                    assert!(writer.bytes.is_empty());
+                } else if limit == 3 {
+                    assert!(matches!(
+                        result,
+                        Err(Error::Io {
+                            kind: io::ErrorKind::BrokenPipe,
+                            ..
+                        })
+                    ));
+                    assert_eq!(writer.bytes, [0xff, 0x00, 0x80]);
+                } else {
+                    if invalid_tail {
+                        assert!(matches!(result, Err(Error::Protocol(_))));
+                    } else {
+                        assert_eq!(result.unwrap(), 4);
+                    }
+                    assert_eq!(writer.bytes, [0xff, 0x00, 0x80, 0x41]);
+                }
+            }
+            assert_eq!((writer.flushes, writer.closes), (0, 0));
+            assert!(conn.ensure_not_poisoned().is_ok());
+            conn.flush_stream().await.unwrap();
+            conn.send(
+                PacketHeader::batch(1),
+                crate::tds::codec::BatchRequest::new("SELECT N'A'", [0; 8]),
+            )
+            .await
+            .unwrap();
+            let mut stream = TokenStream::new(&mut conn).into_query_stream();
+            stream.forward_to_metadata().await.unwrap();
+            assert_eq!(
+                stream.into_row().await.unwrap().unwrap().get::<&str, _>(0),
+                Some("A")
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn into_stream_handles_cancellation_and_timeout_mid_value() {
+        use crate::VarLenType::{BigVarBin, NText};
+        use std::future::Future;
+        use std::sync::{atomic::Ordering, Arc};
+        use std::time::Duration;
+
+        for (ty, max, cancel) in [
+            (BigVarBin, false, true),
+            (BigVarBin, false, false),
+            (BigVarBin, true, true),
+            (BigVarBin, true, false),
+            (NText, false, true),
+            (NText, false, false),
+        ] {
+            let row = if ty == NText {
+                raw_ntext_row(Some(&[1, 2, 3, 4, 5, 6]), false)
+            } else {
+                raw_row(Some(&[1, 2, 3, 4, 5, 6]), max, false)
+            };
+            let mut payload = raw_metadata(raw_type(ty, max), 1);
+            payload.extend(if ty == NText {
+                raw_ntext_row(Some(b"ok"), false)
+            } else {
+                raw_row(Some(b"ok"), max, false)
+            });
+            payload.extend_from_slice(&row[..row.len() - 5]);
+            let mut wire = normal_packet_bytes(&payload);
+            let pause_at = wire.len();
+            let mut tail = row[row.len() - 5..].to_vec();
+            tail.extend(done_token(0, 0, 2));
+            wire.extend(packet_bytes(&tail));
+            let mut next = raw_metadata(raw_type(crate::VarLenType::NVarchar, false), 1);
+            next.extend(raw_row(Some(&[0x41, 0x00]), false, false));
+            next.extend(done_token(0, 0, 1));
+            wire.extend(packet_bytes(&next));
+
+            let ready = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let mut conn = Connection::test_over(
+                MockStream {
+                    data: wire,
+                    pos: 0,
+                    pause_at: Some((pause_at, ready.clone())),
+                    read_error: None,
+                },
+                false,
+            );
+            conn.context_mut()
+                .set_command_timeout((!cancel).then_some(Duration::from_millis(50)));
+            let mut stream = TokenStream::new(&mut conn).into_query_stream();
+            stream.forward_to_metadata().await.unwrap();
+            let mut output = Vec::new();
+            let mut future = Box::pin(stream.into_stream(&mut output));
+            let mut cx = TaskContext::from_waker(futures_util::task::noop_waker_ref());
+            assert!(future.as_mut().poll(&mut cx).is_pending());
+            if cancel {
+                drop(future);
+            } else {
+                let error = tokio::time::timeout(Duration::from_secs(5), future)
+                    .await
+                    .expect("raw-row command timeout must not hang")
+                    .unwrap_err();
+                assert!(is_timed_out(&error), "{ty:?}: {error:?}");
+            }
+            assert_eq!(output, b"ok");
+            assert!(!conn.is_eof());
+            if !cancel {
+                assert!(matches!(
+                    conn.ensure_not_poisoned(),
+                    Err(Error::Protocol(_))
+                ));
+                assert!(matches!(conn.flush_stream().await, Err(Error::Protocol(_))));
+                continue;
+            }
+            assert!(conn.ensure_not_poisoned().is_ok());
+
+            ready.store(true, Ordering::Relaxed);
+            conn.flush_stream().await.unwrap();
+            assert!(conn.is_eof());
+            conn.send(
+                PacketHeader::batch(1),
+                crate::tds::codec::BatchRequest::new("SELECT N'A'", [0; 8]),
+            )
+            .await
+            .unwrap();
+            let mut stream = TokenStream::new(&mut conn).into_query_stream();
+            stream.forward_to_metadata().await.unwrap();
+            assert_eq!(
+                stream.into_row().await.unwrap().unwrap().get::<&str, _>(0),
+                Some("A")
+            );
+        }
     }
 
     // --- (a) flush_done precedence -----------------------------------------

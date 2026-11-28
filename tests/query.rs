@@ -56,6 +56,262 @@ static ENCRYPTED_CONN_STR: Lazy<String> = Lazy::new(|| format!("{};encrypt=true"
 static PLAIN_TEXT_CONN_STR: Lazy<String> =
     Lazy::new(|| format!("{};encrypt=DANGER_PLAINTEXT", *CONN_STR));
 
+// Exact SELECT-only reproductions from https://github.com/tiberius-rs/tiberius/issues/476.
+#[test_on_runtimes]
+async fn into_stream_issue_476_native_json_xml_surrogate_boundaries<S>(
+    mut conn: tiberius::Client<S>,
+) -> Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send,
+{
+    for (sql, expected, xml) in [
+        (
+            "SELECT REPLICATE(CAST(N'a' AS nvarchar(max)), 2026) \
+             + REPLICATE(CAST(N'😀' AS nvarchar(max)), 6) AS v \
+             FOR JSON PATH, WITHOUT_ARRAY_WRAPPER",
+            format!(
+                "{{\"v\":\"{}{}\"}}",
+                "a".repeat(2026),
+                "\u{1f600}".repeat(6)
+            ),
+            false,
+        ),
+        (
+            "SELECT REPLICATE(CAST(N'a' AS nvarchar(max)), 2024) \
+             + REPLICATE(CAST(N'😀' AS nvarchar(max)), 6) AS v FOR XML PATH('row')",
+            format!(
+                "<row><v>{}{}</v></row>",
+                "a".repeat(2024),
+                "\u{1f600}".repeat(6)
+            ),
+            true,
+        ),
+    ] {
+        let error = conn
+            .query(sql, &[])
+            .await?
+            .into_row_stream()
+            .try_next()
+            .await
+            .unwrap_err();
+        if xml {
+            assert!(matches!(error, tiberius::error::Error::Utf16));
+        } else {
+            assert!(matches!(error, tiberius::error::Error::Protocol(_)));
+        }
+
+        let expected_bytes: Vec<u8> = expected.encode_utf16().flat_map(u16::to_le_bytes).collect();
+        let mut output = Vec::new();
+        assert_eq!(
+            conn.simple_query(sql)
+                .await?
+                .into_stream(&mut output)
+                .await?,
+            expected_bytes.len() as u64
+        );
+        assert_eq!(output, expected_bytes);
+    }
+    Ok(())
+}
+
+#[test_on_runtimes]
+async fn into_stream_preserves_text_and_binary_payloads<S>(
+    mut conn: tiberius::Client<S>,
+) -> Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send,
+{
+    let text = "A\u{e9}\u{416}\u{1f600}\"\\";
+    let expected: Vec<u8> = text.encode_utf16().flat_map(u16::to_le_bytes).collect();
+    let mut output = Vec::new();
+    assert_eq!(
+        conn.query("SELECT @P1", &[&text])
+            .await?
+            .into_stream(&mut output)
+            .await?,
+        expected.len() as u64
+    );
+    assert_eq!(output, expected);
+    output.clear();
+    let mut query = Query::new("SELECT @P1");
+    query.bind(text);
+    query
+        .query(&mut conn)
+        .await?
+        .into_stream(&mut output)
+        .await?;
+    assert_eq!(output, expected);
+
+    for (sql, expected) in [
+        (
+            "SELECT CAST(NCHAR(233) COLLATE Latin1_General_100_BIN2 AS varchar(max))",
+            vec![0xe9],
+        ),
+        (
+            "SELECT value FROM (VALUES (1, CAST(0x00FF8022 AS varbinary(max))), \
+             (2, CAST(0x AS varbinary(max))), (3, CAST(0xFE AS varbinary(max)))) \
+             AS chunks(position, value) ORDER BY position",
+            vec![0x00, 0xff, 0x80, 0x22, 0xfe],
+        ),
+        (
+            "SELECT value FROM STRING_SPLIT(N'c,a,b', N',') ORDER BY value",
+            vec![0x61, 0, 0x62, 0, 0x63, 0],
+        ),
+        ("SELECT CAST('a' AS char(3))", b"a  ".to_vec()),
+        (
+            "SELECT CAST(N'a' AS nchar(3))",
+            vec![0x61, 0, 0x20, 0, 0x20, 0],
+        ),
+        ("SELECT CAST(0xFF AS binary(3))", vec![0xff, 0, 0]),
+    ] {
+        output.clear();
+        let count = conn
+            .simple_query(sql)
+            .await?
+            .into_stream(&mut output)
+            .await?;
+        assert_eq!(output, expected, "{sql}");
+        assert_eq!(count, expected.len() as u64);
+    }
+    let mut stream = conn
+        .simple_query(
+            "SELECT CAST(NCHAR(233) COLLATE Latin1_General_100_BIN2_UTF8 AS varchar(max))",
+        )
+        .await?;
+    // Servers may send UTF-16 instead when the client did not negotiate UTF-8.
+    let expected = match stream.columns().await?.unwrap()[0].column_type() {
+        ColumnType::NVarchar => vec![0xe9, 0],
+        ColumnType::BigVarChar => vec![0xc3, 0xa9],
+        ty => panic!("unexpected UTF-8 collation result type: {ty:?}"),
+    };
+    output.clear();
+    stream.into_stream(&mut output).await?;
+    assert_eq!(output, expected);
+
+    use tokio_util::compat::TokioAsyncWriteCompatExt;
+    let mut buffered = tokio::io::BufWriter::new(Vec::new()).compat_write();
+    conn.simple_query("SELECT N'A'")
+        .await?
+        .into_stream(&mut buffered)
+        .await?;
+    assert!(buffered.get_ref().get_ref().is_empty());
+    futures_util::io::AsyncWriteExt::flush(&mut buffered).await?;
+    assert_eq!(buffered.get_ref().get_ref(), &[0x41, 0]);
+
+    let row = conn
+        .query("SELECT @P1", &[&text])
+        .await?
+        .into_row()
+        .await?
+        .unwrap();
+    assert_eq!(row.get::<&str, _>(0), Some(text));
+    Ok(())
+}
+
+#[test_on_runtimes]
+async fn into_stream_concatenates_for_json_and_many_fragments<S>(
+    mut conn: tiberius::Client<S>,
+) -> Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send,
+{
+    let sql = r#"SELECT position, REPLICATE(N'quote" slash\ ' + NCHAR(233), 300) AS text
+                 FROM (VALUES (1), (2), (3)) AS items(position) ORDER BY position FOR JSON PATH"#;
+    let rows = conn.simple_query(sql).await?.into_first_result().await?;
+    let json: String = rows
+        .iter()
+        .map(|row| row.get::<&str, _>(0).unwrap())
+        .collect();
+    let expected: Vec<u8> = json.encode_utf16().flat_map(u16::to_le_bytes).collect();
+    let mut output = Vec::new();
+    conn.simple_query(sql)
+        .await?
+        .into_stream(&mut output)
+        .await?;
+    assert_eq!(output, expected);
+    let parsed: serde_json::Value = serde_json::from_str(&json).unwrap();
+    assert_eq!(parsed.as_array().unwrap().len(), 3);
+
+    let sql = "WITH numbers AS (SELECT TOP (4096) ROW_NUMBER() OVER (ORDER BY a.object_id, \
+               b.object_id) AS n FROM sys.all_objects AS a CROSS JOIN sys.all_objects AS b) \
+               SELECT CONVERT(nvarchar(max), REPLICATE(N'x', 1024)) \
+               FROM numbers ORDER BY n";
+    output.clear();
+    assert_eq!(
+        conn.simple_query(sql)
+            .await?
+            .into_stream(&mut output)
+            .await?,
+        4096 * 2048
+    );
+    assert_eq!(output.len(), 4096 * 2048);
+    assert!(output.chunks(2).all(|pair| pair == [b'x', 0]));
+    Ok(())
+}
+
+#[test_on_runtimes]
+async fn into_stream_errors_leave_connection_reusable<S>(
+    mut conn: tiberius::Client<S>,
+) -> Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send,
+{
+    let mut output = Vec::new();
+    assert_eq!(
+        conn.simple_query("SELECT CAST(N'' AS nvarchar(max)) WHERE 1 = 0")
+            .await?
+            .into_stream(&mut output)
+            .await?,
+        0
+    );
+    assert!(output.is_empty());
+    for (sql, expected_output, server_error) in [
+        ("SET NOCOUNT ON", &[][..], false),
+        ("SELECT CAST(NULL AS nvarchar(max))", &[][..], false),
+        ("SELECT 1", &[][..], false),
+        ("SELECT N'a', N'b'", &[][..], false),
+        ("SELECT N'a'; SELECT N'b'", &[0x61, 0][..], false),
+        (
+            "SELECT N'a'; RAISERROR ('stream failed', 16, 1)",
+            &[0x61, 0][..],
+            true,
+        ),
+        (
+            "RAISERROR ('stream failed', 16, 1); SELECT N'a'",
+            &[0x61, 0][..],
+            true,
+        ),
+    ] {
+        output.clear();
+        let error = conn
+            .simple_query(sql)
+            .await?
+            .into_stream(&mut output)
+            .await
+            .unwrap_err();
+        if server_error {
+            assert!(
+                matches!(error, tiberius::error::Error::Server(ref e) if e.code() == 50000),
+                "{sql}: {error:?}"
+            );
+        } else {
+            assert!(
+                matches!(error, tiberius::error::Error::Conversion(_)),
+                "{sql}: {error:?}"
+            );
+        }
+        assert_eq!(output, expected_output, "{sql}");
+        let row = conn
+            .simple_query("SELECT N'ok'")
+            .await?
+            .into_row()
+            .await?
+            .unwrap();
+        assert_eq!(row.get::<&str, _>(0), Some("ok"));
+    }
+    Ok(())
+}
+
 #[cfg(any(
     feature = "rustls",
     feature = "native-tls",
