@@ -221,7 +221,7 @@ impl<'a> Query<'a> {
             .await?;
 
         let ts = TokenStream::new(&mut client.connection);
-        let mut result = QueryStream::new(ts.try_unfold());
+        let mut result = ts.into_query_stream();
         result.forward_to_metadata().await?;
 
         Ok(result)

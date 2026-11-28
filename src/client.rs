@@ -229,7 +229,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Client<S> {
             .await?;
 
         let ts = TokenStream::new(&mut self.connection);
-        let mut result = QueryStream::new(ts.try_unfold());
+        let mut result = ts.into_query_stream();
         result.forward_to_metadata().await?;
 
         Ok(result)
@@ -288,7 +288,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Client<S> {
 
         let ts = TokenStream::new(&mut self.connection);
 
-        let mut result = QueryStream::new(ts.try_unfold());
+        let mut result = ts.into_query_stream();
         result.forward_to_metadata().await?;
 
         Ok(result)

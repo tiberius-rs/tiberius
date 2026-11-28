@@ -1,7 +1,13 @@
 mod bytes_mut_with_data_columns;
 mod into_row;
 use crate::tds::codec::encode::Encode;
-use crate::{tds::codec::ColumnData, BytesMutWithTypeInfo, SqlReadBytes, TokenType};
+use crate::{
+    tds::codec::{
+        column_data::{plp, text},
+        ColumnData, TokenColMetaData,
+    },
+    BytesMutWithTypeInfo, SqlReadBytes, TokenType, TypeInfo, VarLenType,
+};
 use bytes::BufMut;
 pub(crate) use bytes_mut_with_data_columns::BytesMutWithDataColumns;
 use futures_util::io::AsyncReadExt;
@@ -95,6 +101,56 @@ impl<'a> TokenRow<'a> {
 }
 
 impl TokenRow<'static> {
+    pub(crate) fn raw_payload_len(meta: &TokenColMetaData<'_>) -> crate::Result<usize> {
+        if meta.columns.len() != 1 {
+            return Err(crate::Error::Conversion(
+                "into_stream requires exactly one column".into(),
+            ));
+        }
+
+        match &meta.columns[0].base.ty {
+            TypeInfo::VarLenSized(ctx)
+                if matches!(
+                    ctx.r#type(),
+                    VarLenType::BigChar
+                        | VarLenType::BigVarChar
+                        | VarLenType::NChar
+                        | VarLenType::NVarchar
+                        | VarLenType::NText
+                        | VarLenType::BigBinary
+                        | VarLenType::BigVarBin
+                ) =>
+            {
+                Ok(ctx.len())
+            }
+            _ => Err(crate::Error::Conversion(
+                "into_stream supports only char, varchar, nchar, nvarchar, ntext, binary and varbinary"
+                    .into(),
+            )),
+        }
+    }
+
+    pub(crate) async fn decode_raw<R>(src: &mut R, nbc: bool) -> crate::Result<Option<Vec<u8>>>
+    where
+        R: SqlReadBytes + Unpin,
+    {
+        let meta = src.context().last_meta().ok_or_else(|| {
+            crate::Error::Protocol("ROW token arrived before any COLMETADATA".into())
+        })?;
+        let len = Self::raw_payload_len(&meta)?;
+
+        if nbc && RowBitmap::decode(src, 1).await?.is_null(0) {
+            return Ok(None);
+        }
+
+        match &meta.columns[0].base.ty {
+            TypeInfo::VarLenSized(ctx) if ctx.r#type() == VarLenType::NText => {
+                text::decode_raw(src).await
+            }
+            _ => plp::decode(src, len).await,
+        }
+    }
+
     /// Normal row. We'll read the metadata what we've cached and parse columns
     /// based on that.
     pub(crate) async fn decode<R>(src: &mut R) -> crate::Result<Self>

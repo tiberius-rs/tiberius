@@ -77,6 +77,26 @@ where
     Ok(ColumnData::String(Some(text.into())))
 }
 
+/// Reads an NTEXT payload without decoding its UTF-16 contents.
+pub(crate) async fn decode_raw<R>(src: &mut R) -> crate::Result<Option<Vec<u8>>>
+where
+    R: SqlReadBytes + Unpin,
+{
+    let ptr_len = src.read_u8().await? as usize;
+    if ptr_len == 0 {
+        return Ok(None);
+    }
+
+    let mut raw = Vec::new();
+    crate::sql_read_bytes::read_bytes_into(src, &mut raw, ptr_len, super::MAX_PREALLOC).await?;
+    src.read_i32_le().await?;
+    src.read_u32_le().await?;
+    let byte_len = src.read_u32_le().await? as usize;
+    raw.clear();
+    crate::sql_read_bytes::read_bytes_into(src, &mut raw, byte_len, super::MAX_PREALLOC).await?;
+    Ok(Some(raw))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -1,13 +1,17 @@
-use crate::tds::stream::ReceivedToken;
+use crate::tds::{codec::TokenRow, stream::ReceivedToken};
 use crate::{row::ColumnType, Column, Row};
 use futures_util::{
+    io::{AsyncWrite, AsyncWriteExt},
     ready,
     stream::{BoxStream, Peekable, Stream, StreamExt, TryStreamExt},
 };
 use std::{
     fmt::Debug,
     pin::Pin,
-    sync::Arc,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
     task::{self, Poll},
 };
 
@@ -92,6 +96,7 @@ pub struct QueryStream<'a> {
     token_stream: Peekable<BoxStream<'a, crate::Result<ReceivedToken>>>,
     columns: Option<Arc<Vec<Column>>>,
     result_set_index: Option<usize>,
+    raw_rows: Arc<AtomicBool>,
 }
 
 impl<'a> Debug for QueryStream<'a> {
@@ -106,11 +111,15 @@ impl<'a> Debug for QueryStream<'a> {
 }
 
 impl<'a> QueryStream<'a> {
-    pub(crate) fn new(token_stream: BoxStream<'a, crate::Result<ReceivedToken>>) -> Self {
+    pub(crate) fn new(
+        token_stream: BoxStream<'a, crate::Result<ReceivedToken>>,
+        raw_rows: Arc<AtomicBool>,
+    ) -> Self {
         Self {
             token_stream: token_stream.peekable(),
             columns: None,
             result_set_index: None,
+            raw_rows,
         }
     }
 
@@ -239,6 +248,91 @@ impl<'a> QueryStream<'a> {
         let mut results = self.into_first_result().await?.into_iter();
 
         Ok(results.next())
+    }
+
+    /// Concatenates the original value payload bytes into an asynchronous writer.
+    ///
+    /// Requires exactly one result set containing one `char`, `varchar`, `nchar`,
+    /// `nvarchar`, `ntext`, `binary` or `varbinary` column, including MAX variants. TDS
+    /// framing is removed, but values are not decoded or transcoded: Unicode
+    /// text remains UTF-16LE, other text retains its server encoding, and binary
+    /// data is unchanged. No BOM, delimiters or separators are added.
+    ///
+    /// Call before consuming any [`QueryItem`]. Inspecting the initial
+    /// [`columns`](Self::columns) is allowed. NULLs, unsupported types, additional
+    /// result sets and previously consumed streams return an error. A valid
+    /// result set with no rows succeeds with zero bytes written.
+    ///
+    /// Buffers at most one value in addition to existing transport/writer
+    /// buffers. Awaits each write before reading the next row. The writer is
+    /// neither flushed nor closed; the caller owns those operations. Tokio
+    /// writers require a `tokio_util::compat` adapter.
+    ///
+    /// Returns the number of bytes accepted by the writer on success, after
+    /// consuming the entire response. On error or cancellation, output may be
+    /// partial and the response may be unread. Drop the stream/future before
+    /// reusing the client: the next query drains the remaining packets, or
+    /// [`Client::cancel_query`](crate::Client::cancel_query) explicitly cancels
+    /// and drains the request. A connection poisoned by a command timeout must
+    /// instead be dropped.
+    ///
+    /// ```no_run
+    /// # #[allow(dead_code)]
+    /// # async fn example<S>(client: &mut tiberius::Client<S>) -> tiberius::Result<()>
+    /// # where S: futures_util::io::AsyncRead + futures_util::io::AsyncWrite + Unpin + Send {
+    /// let mut output = Vec::new();
+    /// client.simple_query("SELECT * FROM mytable FOR JSON PATH").await?
+    ///     .into_stream(&mut output).await?;
+    /// // `output` contains UTF-16LE JSON bytes, not UTF-8.
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn into_stream<W>(mut self, output: &mut W) -> crate::Result<u64>
+    where
+        W: AsyncWrite + Unpin + ?Sized,
+    {
+        if self.result_set_index.is_some() {
+            return Err(crate::Error::Conversion(
+                "into_stream must be called before consuming query items".into(),
+            ));
+        }
+
+        let Some(ReceivedToken::NewResultset(meta)) = self.token_stream.try_next().await? else {
+            return Err(crate::Error::Conversion(
+                "into_stream requires exactly one result set".into(),
+            ));
+        };
+        TokenRow::raw_payload_len(&meta)?;
+        self.raw_rows.store(true, Ordering::Relaxed);
+        let mut written = 0;
+
+        while let Some(token) = self.token_stream.try_next().await? {
+            match token {
+                ReceivedToken::NewResultset(_) => {
+                    return Err(crate::Error::Conversion(
+                        "into_stream requires exactly one result set".into(),
+                    ));
+                }
+                ReceivedToken::RawRow(Some(bytes)) => {
+                    output.write_all(&bytes).await?;
+                    written += bytes.len() as u64;
+                }
+                ReceivedToken::RawRow(None) => {
+                    return Err(crate::Error::Conversion(
+                        "into_stream does not support NULL values".into(),
+                    ));
+                }
+                ReceivedToken::Row(_) => {
+                    return Err(crate::Error::Protocol(
+                        "into_stream received an already decoded row".into(),
+                    ));
+                }
+                ReceivedToken::Error(error) => return Err(crate::Error::Server(error)),
+                _ => (),
+            }
+        }
+
+        Ok(written)
     }
 
     /// Convert the stream into a stream of rows, skipping metadata items.
@@ -609,7 +703,7 @@ mod tests {
 
     fn query_stream(tokens: Vec<ReceivedToken>) -> QueryStream<'static> {
         let s = stream::iter(tokens.into_iter().map(Ok::<_, crate::Error>));
-        QueryStream::new(s.boxed())
+        QueryStream::new(s.boxed(), Arc::new(AtomicBool::new(false)))
     }
 
     #[tokio::test]
