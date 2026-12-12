@@ -105,6 +105,13 @@ impl PreloginMessage {
                 EncryptionLevel::NotSupported
             }
             (EncryptionLevel::Off, EncryptionLevel::Off) => EncryptionLevel::Off,
+            // One side supports no encryption and the other doesn't require it:
+            // nothing is encrypted, not even the login (MS-TDS 2.2.6.5).
+            // SQL Server Express LocalDB answers `NotSupported`.
+            (EncryptionLevel::Off, EncryptionLevel::NotSupported)
+            | (EncryptionLevel::NotSupported, EncryptionLevel::Off) => {
+                EncryptionLevel::NotSupported
+            }
             (EncryptionLevel::On, EncryptionLevel::Off)
             | (EncryptionLevel::On, EncryptionLevel::NotSupported) => {
                 return Err(Error::Protocol(
@@ -569,6 +576,30 @@ mod tests {
                 .unwrap(),
             EncryptionLevel::Strict
         );
+    }
+
+    #[cfg(any(
+        feature = "rustls",
+        feature = "native-tls",
+        feature = "vendored-openssl"
+    ))]
+    #[test]
+    fn negotiated_encryption_off_and_not_supported() {
+        // A client at `Off` and a server that supports no encryption (such as
+        // LocalDB), or the other way round: no TLS handshake at all.
+        for (client, server) in [
+            (EncryptionLevel::Off, EncryptionLevel::NotSupported),
+            (EncryptionLevel::NotSupported, EncryptionLevel::Off),
+        ] {
+            let mut prelogin = PreloginMessage::new();
+            prelogin.encryption = server;
+
+            assert_eq!(
+                prelogin.negotiated_encryption(client).unwrap(),
+                EncryptionLevel::NotSupported,
+                "client {client:?}, server {server:?}"
+            );
+        }
     }
 
     #[test]
