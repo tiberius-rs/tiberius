@@ -1,5 +1,11 @@
 # Changes
 
+## Unreleased
+
+- feat: `AuthMethod::SspiToken` logs in with an integrated-security token the
+  caller obtained itself, such as a Kerberos AP-REQ for the server's SPN, on any
+  platform and without a feature.
+
 ## Version 0.13.0
 
 - feat: TLS trust configuration is revamped around two orthogonal axes plus a
