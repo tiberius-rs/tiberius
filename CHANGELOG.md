@@ -2,9 +2,10 @@
 
 ## Unreleased
 
-- chore: `sspi` 0.18 → 0.23 for `sspi-rs`: 0.18 pins `crypto-bigint
+- chore: `sspi` 0.18 → 0.24 for `sspi-rs`: 0.18 pins `crypto-bigint
   =0.7.0-rc.18`, which can't resolve next to crates needing `^0.7.3` (russh
-  0.64, for example). No code change was needed.
+  0.64, for example). No code change was needed. The `sspi-rs` feature now
+  needs Rust 1.93, as `sspi` does.
 
 ## Version 0.13.0
 
