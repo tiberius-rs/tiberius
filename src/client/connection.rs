@@ -795,6 +795,16 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Connection<S> {
                     }
                 }
             }
+            AuthMethod::SspiToken(token) => {
+                // Complete as it is: the LOGINACK (or the refusal) is read by the
+                // caller's `flush_done`, which skips the server's own token if any.
+                login_message.integrated_security(Some(token.expose_secret().to_vec()));
+                let payload = login_message.encode_to_boxed_slice()?;
+                let id = self.context.next_packet_id();
+                self.send_sensitive_login(PacketHeader::login(id), payload)
+                    .await?;
+                self = self.post_login_encryption(encryption);
+            }
             AuthMethod::None => {
                 let id = self.context.next_packet_id();
                 self.send(PacketHeader::login(id), login_message).await?;

@@ -1,4 +1,4 @@
-use secrecy::{ExposeSecret, SecretString};
+use secrecy::{ExposeSecret, SecretSlice, SecretString};
 use zeroize::Zeroize;
 
 /// Build a `SecretString` from owned bytes without leaving an un-zeroized copy
@@ -91,6 +91,14 @@ pub enum AuthMethod {
     /// Authenticate with an AAD token. The token should encode an AAD user/service principal
     /// which has access to SQL Server.
     AADToken(SecretString),
+    /// Authenticate with an integrated-security token the caller obtained itself,
+    /// for example a Kerberos AP-REQ (GSS-API or SPNEGO framed) for the server's
+    /// SPN, `MSSQLSvc/host:port`. The token is sent in the login message and must
+    /// complete the login on its own: a mechanism needing more messages (NTLM,
+    /// or Kerberos with DCE-style authentication) doesn't fit here.
+    ///
+    /// A token is for one connection: servers refuse one they have seen before.
+    SspiToken(SecretSlice<u8>),
     #[doc(hidden)]
     None,
 }
@@ -111,6 +119,7 @@ impl PartialEq for AuthMethod {
             ))]
             (Self::Integrated, Self::Integrated) => true,
             (Self::AADToken(a), Self::AADToken(b)) => a.expose_secret() == b.expose_secret(),
+            (Self::SspiToken(a), Self::SspiToken(b)) => a.expose_secret() == b.expose_secret(),
             (Self::None, Self::None) => true,
             _ => false,
         }
@@ -120,6 +129,12 @@ impl PartialEq for AuthMethod {
 impl Eq for AuthMethod {}
 
 impl AuthMethod {
+    /// Construct an authentication configuration from an integrated-security token
+    /// the caller obtained itself. See [`AuthMethod::SspiToken`].
+    pub fn sspi_token(token: impl Into<Vec<u8>>) -> Self {
+        Self::SspiToken(token.into().into())
+    }
+
     /// Construct a new SQL Server authentication configuration.
     pub fn sql_server(user: impl ToString, password: impl ToString) -> Self {
         Self::SqlServer(SqlServerAuth {
@@ -212,6 +227,16 @@ mod tests {
         let mut s = String::with_capacity(64);
         s.push_str("pw");
         assert_eq!(super::secret_from_string(s).expose_secret(), "pw");
+    }
+
+    #[test]
+    fn sspi_token_compares_and_debug_redacts() {
+        let auth = AuthMethod::sspi_token(vec![0x60, 0x82]);
+        assert_eq!(auth, auth.clone());
+        assert_ne!(auth, AuthMethod::sspi_token(vec![0x60]));
+        let dbg = format!("{:?}", auth);
+        assert!(dbg.contains("REDACTED"), "token not redacted: {dbg}");
+        assert!(!dbg.contains("96"), "token leaked: {dbg}");
     }
 
     #[test]
