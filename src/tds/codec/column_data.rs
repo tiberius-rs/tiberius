@@ -1577,6 +1577,15 @@ mod tests {
         .await;
     }
 
+    #[test]
+    fn numeric_parameter_at_max_scale() {
+        let value = ColumnData::Numeric(Some(Numeric::new_with_scale(1, 38)));
+        assert_eq!(value.type_name(), "numeric(38,38)");
+
+        let wire = encode_without_ti(value).unwrap();
+        assert_eq!(&wire[..4], &[VarLenType::Numericn as u8, 17, 38, 38]);
+    }
+
     #[tokio::test]
     async fn numeric_with_varlen_sized_precision() {
         test_round_trip(
