@@ -80,7 +80,8 @@ impl Numeric {
             result += 1;
         }
 
-        if result == 0 {
+        // At scale 38 all available digits are fractional, so the leading zero cannot count.
+        if result == 0 && self.scale() < Self::MAX_NUMERIC_SCALE {
             1 + self.scale()
         } else {
             result + self.scale()
@@ -631,7 +632,13 @@ mod tests {
     #[test]
     fn new_with_scale_allows_max_scale() {
         // decimal(38, 38) is valid in SQL Server, so scale 38 must be accepted.
-        assert_eq!(Numeric::new_with_scale(1, 38).scale(), 38);
+        for value in [0, 1, -1, 10i128.pow(38) - 1] {
+            let n = Numeric::new_with_scale(value, 38);
+            assert_eq!(n.scale(), 38);
+            assert_eq!(n.precision(), 38);
+        }
+        // An actual integer digit still counts towards the precision.
+        assert_eq!(Numeric::new_with_scale(10i128.pow(38), 38).precision(), 39);
     }
 
     #[test]
