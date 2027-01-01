@@ -28,7 +28,7 @@ where
             } else {
                 codec
                     .decode(buf.as_ref())
-                    .ok_or_else(|| Error::Encoding("invalid sequence".into()))?
+                    .ok_or(Error::InvalidText { column: None })?
             };
 
             Ok(Some(value.into()))
@@ -60,7 +60,7 @@ where
                 // `String::from_utf16` behaviour.
                 let s = char::decode_utf16(units)
                     .collect::<Result<String, _>>()
-                    .map_err(|_| Error::Protocol("nvarchar: invalid UTF-16 sequence".into()))?;
+                    .map_err(|_| Error::InvalidText { column: None })?;
                 Ok(Some(s.into()))
             }
         }
@@ -104,7 +104,7 @@ mod tests {
         )
         .await
         .expect_err("strict nvarchar must reject malformed UTF-16");
-        assert!(matches!(err, Error::Protocol(_)));
+        assert!(matches!(err, Error::InvalidText { column: None }));
     }
 
     // A BigVarChar (non-UTF codepage) value with the collation omitted by the

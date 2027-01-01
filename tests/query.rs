@@ -2888,10 +2888,12 @@ async fn lossy_codepage_config_reaches_decoder() -> Result<()> {
 
     let mut outcomes = outcomes?.into_iter();
     for _ in 0..2 {
-        assert!(matches!(
-            outcomes.next().unwrap(),
-            Err(tiberius::error::Error::Encoding(_))
-        ));
+        assert_eq!(
+            outcomes.next().unwrap().unwrap_err(),
+            tiberius::error::Error::InvalidText {
+                column: Some("malformed".to_string())
+            }
+        );
     }
     let results = outcomes.next().unwrap()?;
     assert_eq!(results.len(), 2);
@@ -2899,6 +2901,42 @@ async fn lossy_codepage_config_reaches_decoder() -> Result<()> {
     assert_eq!(results[0][0].get::<&str, _>(1), Some("\u{fffd}"));
     assert_eq!(results[1][0].get::<&str, _>(0), Some("中文"));
     assert_eq!(results[1][0].get::<&str, _>(1), Some("next"));
+
+    Ok(())
+}
+
+#[test_on_runtimes]
+async fn invalid_text_error_names_the_column<S>(mut conn: tiberius::Client<S>) -> Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send,
+{
+    for value in [
+        "NCHAR(0xD83D) + N'x'",
+        "CAST(NCHAR(0xD83D) + N'x' AS NCHAR(4))",
+        "CAST(NCHAR(0xDE00) + N'x' AS NVARCHAR(MAX))",
+        "CAST(NCHAR(0xD83D) + N'x' AS NTEXT)",
+        "CAST(NCHAR(0xD83D) + N'x' AS SQL_VARIANT)",
+    ] {
+        let sql = format!("SELECT N'fine' AS good, CAST(NULL AS INT) AS empty, {value} AS bad");
+        let error = conn
+            .simple_query(sql)
+            .await?
+            .into_results()
+            .await
+            .unwrap_err();
+
+        assert_eq!(
+            error,
+            tiberius::error::Error::InvalidText {
+                column: Some("bad".to_string())
+            },
+            "{value}"
+        );
+
+        // The value was read whole, so the connection stays in sync.
+        let row = conn.query("SELECT 42", &[]).await?.into_row().await?;
+        assert_eq!(row.unwrap().get::<i32, _>(0), Some(42), "{value}");
+    }
 
     Ok(())
 }
