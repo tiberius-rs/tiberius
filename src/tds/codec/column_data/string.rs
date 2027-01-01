@@ -28,7 +28,7 @@ where
             } else {
                 codec
                     .decode(buf.as_ref())
-                    .ok_or_else(|| Error::InvalidText { column: None })?
+                    .ok_or(Error::InvalidText { column: None })?
             };
 
             Ok(Some(value.into()))
