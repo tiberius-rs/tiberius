@@ -73,6 +73,10 @@ where
     /// the same connection fails cleanly instead of appending a second message
     /// after a half-sent one and silently desyncing the server.
     poisoned: bool,
+    /// The I/O error that broke this connection. Every later use reports it
+    /// again as [`Error::Io`](crate::Error::Io), so a caller that retries on a
+    /// lost connection recognises it by its kind after the first statement too.
+    lost: Option<(io::ErrorKind, String)>,
     /// Set when a `command_timeout` fires mid-response. The tail of the
     /// timed-out response is then still unread on the wire, so the connection is
     /// out of sync with the server and must not be reused. This handle is shared
@@ -175,6 +179,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Connection<S> {
             flushed: false,
             buf: BytesMut::new(),
             poisoned: false,
+            lost: None,
             command_desync: Arc::new(AtomicBool::new(false)),
         };
 
@@ -317,6 +322,14 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Connection<S> {
     /// have left a partial message on the wire. The connection cannot be safely
     /// reused in that state and should be dropped.
     pub(crate) fn ensure_not_poisoned(&self) -> crate::Result<()> {
+        if let Some((kind, message)) = &self.lost {
+            return Err(crate::Error::Io {
+                kind: *kind,
+                message: format!(
+                    "the connection was lost earlier and can no longer be used; open a new connection: {message}"
+                ),
+            });
+        }
         if self.poisoned {
             return Err(crate::Error::Protocol(
                 "connection was left in an inconsistent state by a cancelled write and can no longer be used; open a new connection"
@@ -330,6 +343,13 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Connection<S> {
             ));
         }
         Ok(())
+    }
+
+    /// Remembers the I/O error `e` as the reason this connection is unusable.
+    fn note_lost(&mut self, e: &crate::Error) {
+        if let (None, crate::Error::Io { kind, message }) = (&self.lost, e) {
+            self.lost = Some((*kind, message.clone()));
+        }
     }
 
     /// A handle to the command-timeout desync flag, shared with the token stream
@@ -414,14 +434,18 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Connection<S> {
         self.flushed = false;
 
         let packet = Packet::new(header, data);
-        self.transport.send(packet).await?;
-
-        Ok(())
+        self.transport
+            .send(packet)
+            .await
+            .inspect_err(|e| self.note_lost(e))
     }
 
     /// Sends all pending packages to the wire.
     pub(crate) async fn flush_sink(&mut self) -> crate::Result<()> {
-        self.transport.flush().await
+        self.transport
+            .flush()
+            .await
+            .inspect_err(|e| self.note_lost(e))
     }
 
     /// Sends a TDS Attention signal (packet type `0x06`, MS-TDS section
@@ -897,6 +921,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Connection<S> {
                     flushed: false,
                     buf: BytesMut::new(),
                     poisoned: false,
+                    lost: None,
                     command_desync,
                 })
             }
@@ -943,6 +968,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Connection<S> {
             context: Context::new(),
             buf: BytesMut::new(),
             poisoned,
+            lost: None,
             command_desync: Arc::new(AtomicBool::new(false)),
         }
     }
@@ -1214,7 +1240,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Stream for Connection<S> {
                 this.flushed = packet.is_last();
                 Poll::Ready(Some(Ok(packet)))
             }
-            Some(Err(e)) => Poll::Ready(Some(Err(e))),
+            Some(Err(e)) => {
+                this.note_lost(&e);
+                Poll::Ready(Some(Err(e)))
+            }
             None => Poll::Ready(None),
         }
     }
@@ -1344,11 +1373,11 @@ mod poison_tests {
             _: &mut task::Context<'_>,
             _: &[u8],
         ) -> Poll<io::Result<usize>> {
-            Poll::Ready(Err(io::Error::other("wire down")))
+            Poll::Ready(Err(wire_down()))
         }
 
         fn poll_flush(self: Pin<&mut Self>, _: &mut task::Context<'_>) -> Poll<io::Result<()>> {
-            Poll::Ready(Err(io::Error::other("wire down")))
+            Poll::Ready(Err(wire_down()))
         }
 
         fn poll_close(self: Pin<&mut Self>, _: &mut task::Context<'_>) -> Poll<io::Result<()>> {
@@ -1369,6 +1398,87 @@ mod poison_tests {
 
     fn is_poison_error(err: &crate::Error) -> bool {
         matches!(err, crate::Error::Protocol(msg) if msg.contains("inconsistent state"))
+    }
+
+    /// True for the I/O error of `FailingIo`/`ResetIo`, told again by kind.
+    fn is_lost(err: &crate::Error) -> bool {
+        matches!(
+            err,
+            crate::Error::Io { kind: io::ErrorKind::ConnectionReset, message }
+                if message.contains("lost earlier") && message.contains("wire down")
+        )
+    }
+
+    /// A stream that accepts writes and whose reads fail.
+    struct ResetIo;
+
+    impl AsyncRead for ResetIo {
+        fn poll_read(
+            self: Pin<&mut Self>,
+            _: &mut task::Context<'_>,
+            _: &mut [u8],
+        ) -> Poll<io::Result<usize>> {
+            Poll::Ready(Err(wire_down()))
+        }
+    }
+
+    impl AsyncWrite for ResetIo {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _: &mut task::Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            Poll::Ready(Ok(buf.len()))
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _: &mut task::Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_close(self: Pin<&mut Self>, _: &mut task::Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    fn wire_down() -> io::Error {
+        io::Error::new(io::ErrorKind::ConnectionReset, "wire down")
+    }
+
+    fn first_kind(err: crate::Error) -> io::ErrorKind {
+        match err {
+            crate::Error::Io { kind, .. } => kind,
+            other => panic!("expected an I/O error, got: {other:?}"),
+        }
+    }
+
+    /// A connection lost while a request is written is reported as lost by
+    /// every later use, never as a cancelled write.
+    #[tokio::test]
+    async fn a_connection_lost_on_a_write_is_told_again_as_lost() {
+        let mut conn = connection_over(FailingIo, false);
+        let sent = conn
+            .send(PacketHeader::attention(1), PreloginMessage::new())
+            .await;
+        assert_eq!(
+            first_kind(sent.unwrap_err()),
+            io::ErrorKind::ConnectionReset
+        );
+        for _ in 0..2 {
+            assert!(is_lost(&conn.flush_stream().await.unwrap_err()));
+        }
+        assert!(is_lost(&conn.cancel_request().await.unwrap_err()));
+    }
+
+    /// The same for a connection lost while the rest of an answer is read.
+    #[tokio::test]
+    async fn a_connection_lost_on_a_read_is_told_again_as_lost() {
+        let mut conn = connection_over(ResetIo, false);
+        conn.send(PacketHeader::attention(1), PreloginMessage::new())
+            .await
+            .unwrap();
+        let first = conn.flush_stream().await.unwrap_err();
+        assert_eq!(first_kind(first), io::ErrorKind::ConnectionReset);
+        assert!(is_lost(&conn.flush_stream().await.unwrap_err()));
     }
 
     #[test]
@@ -1468,7 +1578,7 @@ mod poison_tests {
             conn.poisoned,
             "a failed bulk write must poison the connection"
         );
-        assert!(is_poison_error(&conn.ensure_not_poisoned().unwrap_err()));
+        assert!(is_lost(&conn.ensure_not_poisoned().unwrap_err()));
     }
 }
 
