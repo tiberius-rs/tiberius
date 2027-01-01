@@ -655,9 +655,9 @@ impl Config {
     /// so a column can legitimately hold lone (unpaired) surrogates or other
     /// sequences that are not valid Unicode. By default tiberius decodes these
     /// values *strictly*: a malformed sequence aborts the row stream with an
-    /// error — [`Error::Protocol`] for NVARCHAR/NCHAR and [`Error::Utf16`] for
-    /// NTEXT (an odd, desynced byte length is always [`Error::Protocol`], in
-    /// both modes; see below). Strict decoding
+    /// error — [`Error::InvalidText`] with the name of the column (an odd,
+    /// desynced byte length is always [`Error::Protocol`], in both modes; see
+    /// below). Strict decoding
     /// is the safer default because it also surfaces framing desyncs (a decode
     /// that silently "succeeds" on garbage can mask a misaligned read).
     ///
@@ -688,7 +688,7 @@ impl Config {
     /// ```
     ///
     /// [`Error::Protocol`]: crate::error::Error::Protocol
-    /// [`Error::Utf16`]: crate::error::Error::Utf16
+    /// [`Error::InvalidText`]: crate::error::Error::InvalidText
     pub fn lossy_utf16_decoding(&mut self, lossy: bool) {
         self.lossy_utf16_decoding = lossy;
     }
@@ -704,9 +704,9 @@ impl Config {
     /// Enables lossy decoding for code-page character row values.
     ///
     /// Defaults to `false`: bytes that are invalid in the column's collation
-    /// cause an [`Error::Encoding`](crate::Error::Encoding) error. Enabling
-    /// this option replaces those sequences with `U+FFFD` so legacy rows
-    /// containing invalid bytes can still be read.
+    /// cause an [`Error::InvalidText`](crate::Error::InvalidText) error with
+    /// the name of the column. Enabling this option replaces those sequences with
+    /// `U+FFFD` so legacy rows containing invalid bytes can still be read.
     ///
     /// Replacement follows `encoding_rs` / WHATWG decoding, not SQL Server's
     /// `CONVERT(NVARCHAR)` behavior. For example, under `Chinese_PRC_CI_AS`,

@@ -153,7 +153,7 @@ async fn codepage_lossy_replaces_invalid_row_bytes() {
             let error = decode(&type_info(ty, sort_id), wire, false)
                 .await
                 .unwrap_err();
-            assert!(matches!(error, crate::Error::Encoding(_)));
+            assert!(matches!(error, crate::Error::InvalidText { column: None }));
         }
     }
 }

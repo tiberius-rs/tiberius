@@ -1079,7 +1079,7 @@ mod tests {
             .await
             .expect_err("strict decoding must reject malformed UTF-16");
 
-            assert!(matches!(err, Error::Protocol(_)));
+            assert!(matches!(err, Error::InvalidText { column: None }));
         }
     }
 
@@ -1095,7 +1095,7 @@ mod tests {
         .await
         .expect_err("strict decoding must reject malformed UTF-16");
 
-        assert!(matches!(err, Error::Protocol(_)));
+        assert!(matches!(err, Error::InvalidText { column: None }));
     }
 
     #[tokio::test]
@@ -1110,7 +1110,7 @@ mod tests {
         .await
         .expect_err("strict decoding must reject malformed UTF-16");
 
-        assert!(matches!(err, Error::Utf16));
+        assert!(matches!(err, Error::InvalidText { column: None }));
     }
 
     // --- Valid Unicode decodes identically in both modes --------------------
@@ -1225,7 +1225,7 @@ mod tests {
         .await
         .expect_err("malformed XML must retain strict UTF-16 decoding");
 
-        assert!(matches!(error, Error::Protocol(_)));
+        assert!(matches!(error, Error::InvalidText { column: None }));
     }
 
     async fn test_round_trip(ti: TypeInfo, d: ColumnData<'_>) {

@@ -37,6 +37,13 @@ pub enum Error {
     /// The originating [`std::string::FromUtf16Error`] source is intentionally
     /// not carried on this variant.
     Utf16,
+    #[error("Invalid text in column {}", column.as_deref().unwrap_or("?"))]
+    /// A value of a result row is not valid text in the encoding of its column,
+    /// such as an `NVARCHAR` with an unpaired surrogate.
+    InvalidText {
+        /// The name of the column, `None` outside a row.
+        column: Option<String>,
+    },
     #[error("Error parsing an integer: {}", _0)]
     /// Tried to parse an integer that was not an integer.
     ParseInt(std::num::ParseIntError),
@@ -74,6 +81,16 @@ pub enum Error {
 }
 
 impl Error {
+    /// Names `column` as the holder of an invalid text; any other error is unchanged.
+    pub(crate) fn in_column(self, column: &str) -> Self {
+        match self {
+            Error::InvalidText { column: None } => Error::InvalidText {
+                column: Some(column.to_string()),
+            },
+            other => other,
+        }
+    }
+
     /// True, if the error was caused by a deadlock.
     pub fn is_deadlock(&self) -> bool {
         self.code().map(|c| c == 1205).unwrap_or(false)

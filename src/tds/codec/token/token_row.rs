@@ -110,7 +110,9 @@ impl TokenRow<'static> {
         };
 
         for column in col_meta.columns.iter() {
-            let data = ColumnData::decode(src, &column.base.ty).await?;
+            let data = ColumnData::decode(src, &column.base.ty)
+                .await
+                .map_err(|e| e.in_column(&column.col_name))?;
             row.data.push(data);
         }
 
@@ -136,7 +138,9 @@ impl TokenRow<'static> {
             let data = if row_bitmap.is_null(i) {
                 column.base.null_value()
             } else {
-                ColumnData::decode(src, &column.base.ty).await?
+                ColumnData::decode(src, &column.base.ty)
+                    .await
+                    .map_err(|e| e.in_column(&column.col_name))?
             };
 
             row.data.push(data);
@@ -442,5 +446,48 @@ mod tests {
         assert_eq!(row.len(), 2);
         assert_eq!(row.get(0), Some(&ColumnData::I32(None)));
         assert_eq!(row.get(1), Some(&ColumnData::I32(Some(7))));
+    }
+
+    /// A text no encoding reads is refused by the name of its column, in a plain and a null-compressed row.
+    #[tokio::test]
+    async fn an_invalid_text_names_its_column() {
+        use crate::sql_read_bytes::test_utils::IntoSqlReadBytes;
+        use crate::tds::codec::type_info::VarLenContext;
+        use crate::tds::codec::TokenColMetaData;
+        use crate::VarLenType;
+        use std::sync::Arc;
+
+        let column = |name: &'static str| MetaDataColumn {
+            base: BaseMetaDataColumn {
+                flags: ColumnFlag::Nullable.into(),
+                ty: TypeInfo::VarLenSized(VarLenContext::new(VarLenType::NVarchar, 40, None)),
+                table_name: None,
+            },
+            col_name: name.into(),
+        };
+        let columns = Arc::new(TokenColMetaData {
+            columns: vec![column("good"), column("bad")],
+        });
+        for compressed in [false, true] {
+            let mut buf = BytesMut::new();
+            if compressed {
+                buf.put_u8(0);
+            }
+            for unit in ['a' as u16, 0xD800] {
+                buf.put_u16_le(2);
+                buf.put_u16_le(unit);
+            }
+            let mut reader = buf.into_sql_read_bytes();
+            reader.context_mut().set_last_meta(columns.clone());
+            let read = if compressed {
+                TokenRow::decode_nbc(&mut reader).await
+            } else {
+                TokenRow::decode(&mut reader).await
+            };
+            let want = crate::Error::InvalidText {
+                column: Some("bad".to_string()),
+            };
+            assert_eq!(read.unwrap_err(), want, "compressed: {compressed}");
+        }
     }
 }
